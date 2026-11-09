@@ -143,23 +143,29 @@ The lyrics are Apple's own, timed to the recording, and they come from the catal
 
 ## Recommendations
 
-`am recommend` reads your recently played history from Apple Music, asks an OpenAI model for tracks you have not just played, looks each one up in the catalogue, and plays the ones that exist.
+`am recommend` reads your recently played history from Apple Music, gathers real tracks from the catalogue around it, has an OpenAI model rank them, and plays what it picks.
+
+The shape is the one the streaming services use, in three steps:
+
+1. **Retrieve.** The catalogue supplies the candidates, not the model: the popular songs of the artists you play, plus the storefront chart. Only playable recordings that exist are considered, and anything you have just played, anything already queued, and covers and karaoke versions are dropped.
+2. **Rank.** The model sees your recent plays, the scenes they fall into (Tamil, Bollywood, pop, hip-hop, R&B), the artists you play most, and a numbered shortlist of about sixty tracks. It picks by number and gives a reason. It cannot name a track that is not on the list, so a plausible-sounding song that does not exist cannot reach the queue.
+3. **Re-rank.** Go enforces what a model is bad at counting: one track per artist, at most half the batch from any one scene, and a shortlist that is balanced across scenes before the model ever sees it. That is what stops the scene you play most from becoming the whole queue.
 
 The history is Apple's rather than this terminal's: it is the same list your phone and your laptop contribute to, so the first run already has something to work with. The names of your playlists go with it, because "Late Night" and "Gym" say more per word than another row of track titles. That summary is all the model sees, and it sees it only when you give it a key.
 
 ```sh
 am config env                    # create the env file, then put OPENAI_API_KEY=sk-... in it
-am recommend                     # ask, look up, play
+am recommend                     # gather, rank, play
 am recommend --count 5 --print   # just the list, with a reason for each
 ```
 
 A key can live in three places, and the first one that is set wins: `OPENAI_API_KEY` in the environment, the env file `am config env` creates, and the saved settings (`am config set openaiKey`). The env file is a plain `KEY=VALUE` file, owner-only, read before every command, and never sent anywhere except to the model it names. The key goes on its own line, not after the `#` the example uses.
 
-`--model` picks another model, `--window` sets how much history to read (up to 90 plays), and `--json` prints the resolved tracks for a script. A suggestion the catalogue cannot find is reported instead of played, and the artist has to match, so a cover is not passed off as the recording that was meant.
+`--model` picks another model, `--window` sets how much history to read (up to 90 plays), and `--json` prints the resolved tracks for a script.
 
 It does not stop when the batch does. As the last track starts, `am recommend` asks for five more, and keeps asking: the queue runs until you quit. `--once` plays a single batch instead. The same extension works anywhere, so `am play "instant crush" --radio` and `am playlist "Late Night" --radio` turn any queue into one that keeps going, and `Ctrl-C` is still the way out.
 
-The key is the only part that costs money, and the default model is the cheapest one that is good at this: sixty track names in, ten out, well under a cent. A radio session pays that once per five tracks.
+The key is the only part that costs money, and the default model is the cheapest one that is good at this: a shortlist and a history in, ten numbers out, well under a cent. A radio session pays that once per five tracks.
 
 ## Interface
 

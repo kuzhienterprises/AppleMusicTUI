@@ -9,12 +9,25 @@ import (
 	"github.com/kuzhienterprises/AppleMusicTUI/internal/apple"
 )
 
+// song builds a playable catalogue track: a candidate without a preview cannot
+// be queued, so the fixtures carry one.
+func song(id, name, artist string, genres ...string) apple.Song {
+	return apple.Song{
+		ID:         id,
+		CatalogID:  id,
+		Name:       name,
+		Artist:     artist,
+		Genres:     genres,
+		PreviewURL: "https://example.test/" + id + ".m4a",
+	}
+}
+
 func TestBuildProfileTalliesTheHistory(t *testing.T) {
 	plays := []apple.Song{
-		{Name: "One", Artist: "Alpha & Guest", Genres: []string{"Pop", "Dance"}},
-		{Name: "Two", Artist: "Alpha", Genres: []string{"Pop"}},
-		{Name: "Three", Artist: "Beta", Genres: []string{"Indie"}},
-		{Name: "One", Artist: "Alpha & Guest", Genres: []string{"Pop", "Dance"}},
+		song("1", "One", "Alpha & Guest", "Pop", "Dance"),
+		song("2", "Two", "Alpha", "Pop"),
+		song("3", "Three", "Beta", "Indie"),
+		song("1", "One", "Alpha & Guest", "Pop", "Dance"),
 	}
 
 	profile := BuildProfile(plays, []string{"Late Night"})
@@ -34,196 +47,371 @@ func TestBuildProfileTalliesTheHistory(t *testing.T) {
 	}
 }
 
-// The prompt is the product of this package, so it is checked the way a layout
-// would be: the things the model needs to know have to be in it.
-func TestPromptCarriesTheHistory(t *testing.T) {
+// Lanes are the scenes the recommender balances around, so they have to come
+// out of the history with their players attached.
+func TestBuildProfileGroupsThePlaysIntoScenes(t *testing.T) {
 	profile := BuildProfile([]apple.Song{
-		{Name: "Karma Police", Artist: "Radiohead", Album: "OK Computer", Genres: []string{"Alternative"}},
-		{Name: "Sweater Weather", Artist: "The Neighbourhood"},
-	}, []string{"Gym", "Late Night"})
+		song("1", "Hukum", "Anirudh", "Tamil", "Music", "Indian", "Regional Indian", "Soundtrack"),
+		song("2", "Vaseegara", "Bombay Jayashri", "Tamil", "Music", "Indian"),
+		song("3", "Hukum", "Anirudh", "Tamil", "Music", "Indian"),
+		song("4", "Perfect", "Ed Sheeran", "Pop", "Music", "Singer/Songwriter"),
+	}, nil)
 
-	system, user := prompt(profile, 8)
-
-	if !strings.Contains(user, "Karma Police | Radiohead | OK Computer") {
-		t.Errorf("the recent plays are missing:\n%s", user)
+	if len(profile.Lanes) != 2 {
+		t.Fatalf("lanes = %+v, want Tamil and Pop", profile.Lanes)
 	}
-	if !strings.Contains(user, "Sweater Weather | The Neighbourhood\n") {
-		t.Errorf("a track without an album grew a separator:\n%s", user)
+	if profile.Lanes[0].Name != "Tamil" || profile.Lanes[0].Plays != 3 {
+		t.Errorf("the first lane is %+v, want Tamil three plays", profile.Lanes[0])
 	}
-	if !strings.Contains(user, "Radiohead (1)") {
-		t.Errorf("the artist tally is missing:\n%s", user)
+	if profile.Lanes[0].Artists[0].Name != "Anirudh" || profile.Lanes[0].Artists[0].Times != 2 {
+		t.Errorf("the Tamil artists are %+v", profile.Lanes[0].Artists)
 	}
-	if !strings.Contains(user, "Alternative (1)") {
-		t.Errorf("the genre tally is missing:\n%s", user)
-	}
-	if !strings.Contains(user, "- Gym") || !strings.Contains(user, "- Late Night") {
-		t.Errorf("the playlists are missing:\n%s", user)
-	}
-	if !strings.Contains(user, "Suggest 8 tracks.") {
-		t.Errorf("the count is missing:\n%s", user)
-	}
-	if !strings.Contains(system, "Never repeat a track from the recent list") {
-		t.Errorf("the system prompt does not forbid repeats:\n%s", system)
+	if profile.Lanes[1].Name != "Pop" || profile.Lanes[1].Plays != 1 {
+		t.Errorf("the second lane is %+v, want Pop", profile.Lanes[1])
 	}
 }
 
-// fakeModel answers with whatever the test wants, which is how the parsing and
+// "Music" is Apple's catch-all genre and matches everything, so it says
+// nothing and is left out of the tally.
+func TestBuildProfileIgnoresTheCatchAllGenre(t *testing.T) {
+	profile := BuildProfile([]apple.Song{
+		song("1", "One", "X", "Music", "Pop"),
+	}, nil)
+
+	if len(profile.Genres) != 1 || profile.Genres[0].Name != "Pop" {
+		t.Errorf("genres = %+v, want only Pop", profile.Genres)
+	}
+}
+
+// Taking the eight most played artists is how a queue fills with the same
+// scene: the tally is one column and the scene somebody plays most owns it.
+func TestSeedsSpreadAcrossTheScenes(t *testing.T) {
+	profile := Profile{Lanes: []Lane{
+		{Name: "Tamil", Plays: 30, Artists: []Count{{"Rahman", 10}, {"Anirudh", 8}, {"Harris", 5}}},
+		{Name: "Pop", Plays: 4, Artists: []Count{{"Adele", 3}, {"Sheeran", 1}}},
+	}}
+
+	seeds := profile.Seeds(4)
+	want := []Seed{
+		{Artist: "Rahman", Lane: "Tamil"},
+		{Artist: "Adele", Lane: "Pop"},
+		{Artist: "Anirudh", Lane: "Tamil"},
+		{Artist: "Sheeran", Lane: "Pop"},
+	}
+	if len(seeds) != len(want) {
+		t.Fatalf("seeds = %+v, want %+v", seeds, want)
+	}
+	for i := range want {
+		if seeds[i] != want[i] {
+			t.Fatalf("seeds = %+v, want %+v", seeds, want)
+		}
+	}
+}
+
+// fakeCatalogue is a catalogue that knows a handful of artists and one chart.
+type fakeCatalogue struct {
+	artists map[string]apple.Artist
+	songs   map[string][]apple.Song
+	chart   []apple.Song
+	err     error
+	seeds   *[]string
+}
+
+func (f fakeCatalogue) SearchArtist(_ context.Context, name string) (apple.Artist, error) {
+	if f.err != nil {
+		return apple.Artist{}, f.err
+	}
+	if f.seeds != nil {
+		*f.seeds = append(*f.seeds, name)
+	}
+	artist, ok := f.artists[name]
+	if !ok {
+		return apple.Artist{}, errors.New("no such artist")
+	}
+	return artist, nil
+}
+
+func (f fakeCatalogue) ArtistSongs(_ context.Context, id string, limit int) ([]apple.Song, error) {
+	songs := f.songs[id]
+	if len(songs) > limit {
+		songs = songs[:limit]
+	}
+	return songs, nil
+}
+
+func (f fakeCatalogue) ChartSongs(_ context.Context, limit int) ([]apple.Song, error) {
+	chart := f.chart
+	if len(chart) > limit {
+		chart = chart[:limit]
+	}
+	return chart, nil
+}
+
+// twoScenes is a listener who plays Tamil film music and a little pop, with a
+// catalogue that has plenty of both.
+func twoScenes() (Profile, fakeCatalogue) {
+	profile := Profile{
+		Lanes: []Lane{
+			{Name: "Tamil", Plays: 30, Artists: []Count{{"Rahman", 10}}},
+			{Name: "Pop", Plays: 6, Artists: []Count{{"Adele", 3}}},
+		},
+	}
+
+	var tamil, pop []apple.Song
+	for i := 0; i < 12; i++ {
+		number := string(rune('A' + i))
+		tamil = append(tamil, song("t"+number, "Tamil Track "+number, "Rahman", "Tamil", "Music"))
+		pop = append(pop, song("p"+number, "Pop Track "+number, "Adele", "Pop", "Music"))
+	}
+	// The chart leans the way charts in this storefront do: mostly Tamil.
+	chart := append([]apple.Song(nil), tamil[:8]...)
+	chart = append(chart, pop[:2]...)
+
+	catalogue := fakeCatalogue{
+		artists: map[string]apple.Artist{
+			"Rahman": {ID: "ar", Name: "Rahman"},
+			"Adele":  {ID: "ad", Name: "Adele"},
+		},
+		songs: map[string][]apple.Song{"ar": tamil, "ad": pop},
+		chart: chart,
+	}
+	return profile, catalogue
+}
+
+// The shortlist is what the model sees, so the balance has to happen before the
+// prompt rather than after it: a pool that is 90% one scene produces a batch
+// that is 90% one scene, whatever the instructions say.
+func TestGatherBalancesTheShortlistAcrossScenes(t *testing.T) {
+	profile, catalogue := twoScenes()
+
+	pool, err := Gather(context.Background(), catalogue, profile, Retrieval{
+		Seeds: 2, PerArtist: 12, Chart: 10, Pool: 10,
+	})
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	if len(pool) != 10 {
+		t.Fatalf("pool has %d tracks, want 10", len(pool))
+	}
+
+	counts := map[string]int{}
+	for _, candidate := range pool {
+		counts[candidate.Lane]++
+	}
+	if counts["Tamil"] != 5 || counts["Pop"] != 5 {
+		t.Errorf("pool = %v, want five from each scene", counts)
+	}
+}
+
+// Songs already in the history, songs already queued, covers and duplicate
+// releases are not recommendations: they are the same track offered twice.
+func TestGatherSkipsWhatWasAlreadyPlayed(t *testing.T) {
+	profile, catalogue := twoScenes()
+	profile.Recent = []apple.Song{
+		song("tA", "Tamil Track A", "Rahman", "Tamil"),
+		// A re-release: the same song under another id.
+		song("rel", "Tamil Track B", "Rahman", "Tamil"),
+	}
+	profile.Queued = []string{"Queued Song — Rahman"}
+
+	catalogue.songs["ar"] = append([]apple.Song{
+		song("tq", "Queued Song", "Rahman", "Tamil"),
+		song("tcov", "Hallelujah (Cover Version)", "Rahman", "Tamil"),
+		song("tkar", "Karaoke Night", "Rahman", "Tamil"),
+	}, catalogue.songs["ar"]...)
+
+	pool, err := Gather(context.Background(), catalogue, profile, Retrieval{
+		Seeds: 1, PerArtist: 12, Chart: 0, Pool: 20,
+	})
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+
+	unwanted := map[string]string{
+		"Tamil Track A":     "played recently",
+		"Tamil Track B":     "a re-release of something played recently",
+		"Queued Song":       "already queued",
+		"Hallelujah (Cover": "a cover",
+		"Karaoke Night":     "a karaoke backing",
+	}
+	for _, candidate := range pool {
+		if why, bad := unwanted[candidate.Song.Name]; bad {
+			t.Errorf("%q is in the pool: %s", candidate.Song.Name, why)
+		}
+	}
+}
+
+// One artist with an awkward credit should cost that artist, not the whole
+// recommendation.
+func TestGatherSurvivesASeedThatCannotBeFound(t *testing.T) {
+	profile, catalogue := twoScenes()
+
+	pool, err := Gather(context.Background(), catalogue, profile, Retrieval{Seeds: 2, Pool: 5})
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	if len(pool) == 0 {
+		t.Fatal("one dead seed emptied the pool")
+	}
+}
+
+// fakeModel answers with whatever the test wants, which is how the ranking and
 // the tidying up around it are checked without a network.
 type fakeModel struct {
 	answer string
 	err    error
 	called bool
+	system string
+	user   string
 }
 
-func (f *fakeModel) JSON(context.Context, string, map[string]any, string, string) ([]byte, error) {
+func (f *fakeModel) JSON(_ context.Context, _ string, _ map[string]any, system, user string) ([]byte, error) {
 	f.called = true
+	f.system, f.user = system, user
 	return []byte(f.answer), f.err
 }
 
-func TestAskTidiesTheAnswer(t *testing.T) {
-	model := &fakeModel{answer: `{"suggestions":[
-		{"title":"  Karma Police  ","artist":" Radiohead ","why":" the obvious one "},
-		{"title":"Karma Police","artist":"Radiohead","why":"duplicate"},
-		{"title":"","artist":"Nobody","why":"empty title"},
-		{"title":"Sweater Weather","artist":"The Neighbourhood","why":""}
+// alternating is a shortlist that alternates scenes, the way Gather hands one
+// over. Each track has its own artist, so the per-artist cap does not decide
+// what these tests are about.
+func alternating() []Candidate {
+	var candidates []Candidate
+	for i := 0; i < 6; i++ {
+		letter := string(rune('A' + i))
+		candidates = append(candidates,
+			Candidate{
+				Song:   song("t"+letter, "Tamil "+letter, "Tamil Artist "+letter, "Tamil"),
+				Lane:   "Tamil",
+				Source: SourceArtist,
+			},
+			Candidate{
+				Song:   song("p"+letter, "Pop "+letter, "Pop Artist "+letter, "Pop"),
+				Lane:   "Pop",
+				Source: SourceArtist,
+			},
+		)
+	}
+	return candidates
+}
+
+func TestChooseTakesTheModelsPicksInOrder(t *testing.T) {
+	model := &fakeModel{answer: `{"picks":[
+		{"index": 3, "why": " the Tamil you keep coming back to "},
+		{"index": 2, "why": "a pop song for the drive"}
 	]}`}
 
-	suggestions, err := Ask(context.Background(), model, Profile{}, 10)
+	picks, err := Choose(context.Background(), model, Profile{}, alternating(), Choice{Count: 2})
 	if err != nil {
-		t.Fatalf("Ask: %v", err)
+		t.Fatalf("Choose: %v", err)
 	}
 	if !model.called {
 		t.Fatal("the model was never asked")
 	}
-	if len(suggestions) != 2 {
-		t.Fatalf("got %d suggestions, want 2: %+v", len(suggestions), suggestions)
+	if len(picks) != 2 {
+		t.Fatalf("got %d picks, want 2", len(picks))
 	}
-	if suggestions[0].Title != "Karma Police" || suggestions[0].Artist != "Radiohead" {
-		t.Errorf("the suggestion was not trimmed: %+v", suggestions[0])
+	if picks[0].Song.Name != "Tamil B" || picks[0].Why != "the Tamil you keep coming back to" {
+		t.Errorf("the first pick is %+v, want the model's third entry", picks[0])
 	}
-	if suggestions[0].Why != "the obvious one" {
-		t.Errorf("why = %q", suggestions[0].Why)
+	if picks[1].Song.Name != "Pop A" {
+		t.Errorf("the second pick is %+v, want the model's second entry", picks[1])
 	}
 }
 
-func TestAskCapsTheAnswer(t *testing.T) {
-	model := &fakeModel{answer: `{"suggestions":[
-		{"title":"A","artist":"X","why":""},
-		{"title":"B","artist":"X","why":""},
-		{"title":"C","artist":"X","why":""}
+// The model is good at taste and unreliable at arithmetic: a batch that is
+// three quarters one scene gets trimmed, and the rest is filled from the
+// shortlist rather than left short.
+func TestChooseEnforcesTheSceneCapAndFills(t *testing.T) {
+	model := &fakeModel{answer: `{"picks":[
+		{"index": 1, "why": "one"},
+		{"index": 3, "why": "two"},
+		{"index": 5, "why": "three"},
+		{"index": 7, "why": "four"},
+		{"index": 9, "why": "five"}
 	]}`}
 
-	suggestions, err := Ask(context.Background(), model, Profile{}, 2)
+	picks, err := Choose(context.Background(), model, Profile{}, alternating(), Choice{Count: 4, PerLane: 2})
 	if err != nil {
-		t.Fatalf("Ask: %v", err)
+		t.Fatalf("Choose: %v", err)
 	}
-	if len(suggestions) != 2 {
-		t.Errorf("got %d suggestions, want 2", len(suggestions))
+	if len(picks) != 4 {
+		t.Fatalf("got %d picks, want 4", len(picks))
+	}
+	lanes := map[string]int{}
+	for _, pick := range picks {
+		for _, candidate := range alternating() {
+			if candidate.Song.ID == pick.Song.ID {
+				lanes[candidate.Lane]++
+			}
+		}
+	}
+	if lanes["Tamil"] != 2 || lanes["Pop"] != 2 {
+		t.Errorf("picks = %v, want two from each scene", lanes)
 	}
 }
 
-func TestAskWithoutAnythingUsable(t *testing.T) {
-	model := &fakeModel{answer: `{"suggestions":[{"title":"","artist":"","why":""}]}`}
+// A model that answers with nonsense, an index out of range or an artist it has
+// already used should still produce a full batch: the shortlist is playable on
+// its own.
+func TestChooseFillsAroundABadAnswer(t *testing.T) {
+	model := &fakeModel{answer: `{"picks":[
+		{"index": 0, "why": "not a number"},
+		{"index": 99, "why": "past the end"},
+		{"index": 1, "why": "one"}
+	]}`}
 
-	if _, err := Ask(context.Background(), model, Profile{}, 5); err == nil {
-		t.Fatal("an empty answer was accepted")
+	picks, err := Choose(context.Background(), model, Profile{}, alternating(), Choice{Count: 5})
+	if err != nil {
+		t.Fatalf("Choose: %v", err)
+	}
+	if len(picks) != 5 {
+		t.Fatalf("got %d picks, want a full batch of 5", len(picks))
+	}
+	if picks[0].Why != "one" {
+		t.Errorf("the model's reason was lost: %+v", picks[0])
+	}
+	if picks[1].Why == "" {
+		t.Error("a filled pick has no reason at all")
 	}
 }
 
-func TestAskReportsTheModelsFailure(t *testing.T) {
+func TestChooseReportsTheModelsFailure(t *testing.T) {
 	model := &fakeModel{err: errors.New("no key")}
 
-	if _, err := Ask(context.Background(), model, Profile{}, 5); err == nil {
+	if _, err := Choose(context.Background(), model, Profile{}, alternating(), Choice{Count: 5}); err == nil {
 		t.Fatal("the model's error was swallowed")
 	}
 }
 
-// resolver is a catalogue that knows a handful of tracks, and answers the way
-// a search does: the best guess first, plus the neighbours.
-func resolver(library ...apple.Song) Searcher {
-	return func(_ context.Context, query string) ([]apple.Song, error) {
-		var matches []apple.Song
-		for _, song := range library {
-			if strings.Contains(strings.ToLower(song.Name+" "+song.Artist), strings.ToLower(strings.SplitN(query, " ", 2)[0])) {
-				matches = append(matches, song)
-			}
-		}
-		return matches, nil
-	}
-}
+// The prompt is the product of this package, so it is checked the way a layout
+// would be: the things the model needs to know have to be in it.
+func TestPromptCarriesTheHistoryAndTheShortlist(t *testing.T) {
+	profile := BuildProfile([]apple.Song{
+		song("1", "Karma Police", "Radiohead", "Alternative"),
+		song("2", "Sweater Weather", "The Neighbourhood", "Alternative"),
+	}, []string{"Gym", "Late Night"})
 
-func TestResolvePicksTheRightRecording(t *testing.T) {
-	search := resolver(
-		apple.Song{ID: "cover", Name: "Hallelujah", Artist: "Some Choir"},
-		apple.Song{ID: "real", Name: "Hallelujah", Artist: "Jeff Buckley", Album: "Grace"},
-	)
+	system, user := rankPrompt(profile, []Candidate{
+		{Song: song("3", "Hukum", "Anirudh", "Tamil"), Lane: "Tamil", Source: SourceArtist},
+	}, Choice{Count: 3, PerArtist: 1, PerLane: 2}.withDefaults())
 
-	picks, missed, err := Resolve(context.Background(), search, []Suggestion{
-		{Title: "Hallelujah", Artist: "Jeff Buckley", Why: "the one that aches"},
-	}, 10)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
+	if !strings.Contains(user, "Karma Police | Radiohead") {
+		t.Errorf("the recent plays are missing:\n%s", user)
 	}
-	if len(missed) != 0 {
-		t.Errorf("missed = %+v", missed)
+	if !strings.Contains(user, "- Alternative (2 plays)") {
+		t.Errorf("the scenes are missing:\n%s", user)
 	}
-	if len(picks) != 1 || picks[0].Song.ID != "real" {
-		t.Fatalf("picks = %+v, want the Jeff Buckley recording", picks)
+	if !strings.Contains(user, "1. Tamil | Hukum - Anirudh") {
+		t.Errorf("the shortlist is missing or is not numbered:\n%s", user)
 	}
-	if picks[0].Why != "the one that aches" {
-		t.Errorf("the reason was lost: %+v", picks[0])
+	if !strings.Contains(user, "- Gym") || !strings.Contains(user, "- Late Night") {
+		t.Errorf("the playlists are missing:\n%s", user)
 	}
-}
-
-// The artist is what tells a cover from the recording that was meant, so a
-// track by the wrong artist is a miss rather than a hit.
-func TestResolveNeedsTheArtist(t *testing.T) {
-	search := resolver(apple.Song{ID: "cover", Name: "Hallelujah", Artist: "Some Choir"})
-
-	picks, missed, err := Resolve(context.Background(), search, []Suggestion{
-		{Title: "Hallelujah", Artist: "Jeff Buckley"},
-	}, 10)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
+	if !strings.Contains(user, "Pick 3 by number.") {
+		t.Errorf("the count is missing:\n%s", user)
 	}
-	if len(picks) != 0 {
-		t.Fatalf("picks = %+v, want none", picks)
-	}
-	if len(missed) != 1 {
-		t.Fatalf("missed = %+v, want the suggestion", missed)
-	}
-}
-
-func TestResolveDropsRepeats(t *testing.T) {
-	search := resolver(apple.Song{ID: "one", Name: "Karma Police", Artist: "Radiohead"})
-
-	picks, _, err := Resolve(context.Background(), search, []Suggestion{
-		{Title: "Karma Police", Artist: "Radiohead"},
-		{Title: "Karma Police", Artist: "Radiohead"},
-	}, 10)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if len(picks) != 1 {
-		t.Errorf("got %d picks, want 1", len(picks))
-	}
-}
-
-func TestResolveHonoursTheLimit(t *testing.T) {
-	search := resolver(
-		apple.Song{ID: "one", Name: "Karma Police", Artist: "Radiohead"},
-		apple.Song{ID: "two", Name: "Sweater Weather", Artist: "The Neighbourhood"},
-	)
-
-	picks, _, err := Resolve(context.Background(), search, []Suggestion{
-		{Title: "Karma Police", Artist: "Radiohead"},
-		{Title: "Sweater Weather", Artist: "The Neighbourhood"},
-	}, 1)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
-	if len(picks) != 1 {
-		t.Errorf("got %d picks, want 1", len(picks))
+	if !strings.Contains(system, "never name a track yourself") {
+		t.Errorf("the system prompt does not close the shortlist:\n%s", system)
 	}
 }
 
@@ -244,26 +432,8 @@ func TestFirstArtist(t *testing.T) {
 	}
 }
 
-func TestTitleScoreIgnoresCaseAndPunctuation(t *testing.T) {
-	if score := titleScore("Don't Stop Me Now", "Dont Stop Me Now (Remastered)"); score == 0 {
-		t.Error("a remastered title did not match")
-	}
-	if score := titleScore("Karma Police", "Karma Police"); score != 2 {
-		t.Errorf("an exact title scored %d, want 2", score)
-	}
-	if score := titleScore("Karma Police", "Paranoid Android"); score != 0 {
-		t.Errorf("different titles scored %d, want 0", score)
-	}
-}
-
-// "Music" is Apple's catch-all genre and matches everything, so it says
-// nothing and is left out of the tally.
-func TestBuildProfileIgnoresTheCatchAllGenre(t *testing.T) {
-	profile := BuildProfile([]apple.Song{
-		{Name: "One", Artist: "X", Genres: []string{"Music", "Pop"}},
-	}, nil)
-
-	if len(profile.Genres) != 1 || profile.Genres[0].Name != "Pop" {
-		t.Errorf("genres = %+v, want only Pop", profile.Genres)
+func TestNormaliseIgnoresCaseAndPunctuation(t *testing.T) {
+	if got, want := normalise("Don't Stop Me Now"), normalise("Dont Stop Me Now"); got != want {
+		t.Errorf("normalise = %q, want %q", got, want)
 	}
 }

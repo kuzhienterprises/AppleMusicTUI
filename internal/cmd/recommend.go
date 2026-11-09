@@ -40,13 +40,19 @@ func newRecommendCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "recommend",
 		Short: "Ask a model what to play next, and play it",
-		Long: `Reads your recently played history from Apple Music, asks an OpenAI model for
-tracks you have not just played, looks each one up in the catalogue, and plays
-the ones that exist.
+		Long: `Reads your recently played history from Apple Music, gathers real tracks from
+the catalogue around the artists and scenes you actually listen to, asks an
+OpenAI model to rank them, and plays the ones it picks.
+
+The catalogue supplies the candidates and the model only chooses between them,
+so a track it imagines cannot reach the queue. The shortlist is balanced across
+the scenes in your history - Tamil film music, Bollywood, pop, hip-hop - and the
+batch is capped per artist and per scene, so the one you play most cannot fill
+it.
 
 When that batch runs out it asks again, and keeps the queue going until you
-quit: five tracks at a time, chosen from what you have been listening to.
---once plays just the one batch, and --print lists it without playing.
+quit: five tracks at a time. --once plays just the one batch, and --print lists
+it without playing.
 
 The recommendations come from your own listening: what Apple has recorded
 across your devices, plus the names of your playlists. Nothing about you is
@@ -90,25 +96,16 @@ The key is read from OPENAI_API_KEY, or from ` + "`am config set openaiKey`" + `
 
 			profile := recommend.BuildProfile(plays, playlistNames(ctx, session))
 
-			ui.Step("Asking %s for %d tracks", model, count)
-			suggestions, err := recommend.Ask(ctx, ai.NewClient(key, model), profile, count)
+			ui.Step("Gathering tracks around what you listen to")
+			candidates, err := recommend.Gather(ctx, session.Client, profile, recommend.Retrieval{})
 			if err != nil {
 				return err
 			}
 
-			ui.Step("Looking them up in the catalogue")
-			picks, missed, err := recommend.Resolve(ctx, func(ctx context.Context, query string) ([]apple.Song, error) {
-				return session.Client.SearchSongs(ctx, query, 5)
-			}, suggestions, count)
+			ui.Step("Asking %s to choose %d of %d", model, count, len(candidates))
+			picks, err := recommend.Choose(ctx, ai.NewClient(key, model), profile, candidates, recommend.Choice{Count: count})
 			if err != nil {
 				return err
-			}
-
-			for _, suggestion := range missed {
-				ui.Warn("Could not find %q by %s in the catalogue.", suggestion.Title, suggestion.Artist)
-			}
-			if len(picks) == 0 && !asJSON {
-				return errors.New("none of the suggestions could be found in the catalogue")
 			}
 
 			switch {
@@ -116,8 +113,7 @@ The key is read from OPENAI_API_KEY, or from ` + "`am config set openaiKey`" + `
 				return printJSON(struct {
 					Model  string           `json:"model"`
 					Tracks []printableTrack `json:"tracks"`
-					Missed []string         `json:"missed,omitempty"`
-				}{Model: model, Tracks: printable(picks), Missed: labels(missed)})
+				}{Model: model, Tracks: printable(picks)})
 			case printOnly, !interactive():
 				printRecommendations(picks)
 				return nil
@@ -181,20 +177,18 @@ func radioQueue(session *auth.Session, key, model string, full bool) tui.Extend 
 		profile := recommend.BuildProfile(plays, playlistNames(ctx, session))
 		profile.Queued = queueLabels(queued)
 
-		suggestions, err := recommend.Ask(ctx, ai.NewClient(key, model), profile, radioBatch)
+		candidates, err := recommend.Gather(ctx, session.Client, profile, recommend.Retrieval{})
 		if err != nil {
 			return nil, err
 		}
 
-		picks, _, err := recommend.Resolve(ctx, func(ctx context.Context, query string) ([]apple.Song, error) {
-			return session.Client.SearchSongs(ctx, query, 5)
-		}, suggestions, radioBatch)
+		picks, err := recommend.Choose(ctx, ai.NewClient(key, model), profile, candidates, recommend.Choice{Count: radioBatch})
 		if err != nil {
 			return nil, err
 		}
 
-		// The model was told what is already queued, but that is a request
-		// rather than a guarantee: anything it repeats is dropped here, by
+		// The pool already excludes what is queued, but the exclusion is by
+		// identity: anything that slipped through is dropped here by
 		// catalogue id, so a second pressing of the same song is dropped too.
 		seen := map[string]bool{}
 		for _, track := range queued {
@@ -202,10 +196,7 @@ func radioQueue(session *auth.Session, key, model string, full bool) tui.Extend 
 		}
 		songs := make([]apple.Song, 0, len(picks))
 		for _, pick := range picks {
-			id := pick.Song.CatalogID
-			if id == "" {
-				id = pick.Song.ID
-			}
+			id := pick.Song.Key()
 			if seen[id] {
 				continue
 			}
@@ -213,7 +204,7 @@ func radioQueue(session *auth.Session, key, model string, full bool) tui.Extend 
 			songs = append(songs, pick.Song)
 		}
 		if len(songs) == 0 {
-			return nil, errors.New("every track the model suggested is already queued")
+			return nil, errors.New("every track chosen is already queued")
 		}
 
 		tracks, _, _ := buildTracks(songs, !full)
@@ -288,12 +279,4 @@ func printable(picks []recommend.Pick) []printableTrack {
 		})
 	}
 	return tracks
-}
-
-func labels(suggestions []recommend.Suggestion) []string {
-	out := make([]string, 0, len(suggestions))
-	for _, suggestion := range suggestions {
-		out = append(out, suggestion.Title+" - "+suggestion.Artist)
-	}
-	return out
 }

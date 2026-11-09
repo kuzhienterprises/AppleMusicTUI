@@ -29,6 +29,16 @@ type Song struct {
 // player.
 func (s Song) Playable() bool { return s.PreviewURL != "" }
 
+// Key is the catalogue id when there is one and the library id otherwise. It is
+// the identity used for deduplication: the same recording has one catalogue id
+// however it was reached.
+func (s Song) Key() string {
+	if s.CatalogID != "" {
+		return s.CatalogID
+	}
+	return s.ID
+}
+
 // Label renders "Title — Artist" for lists.
 func (s Song) Label() string {
 	if s.Artist == "" {
